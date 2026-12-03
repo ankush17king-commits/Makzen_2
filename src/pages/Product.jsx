@@ -100,13 +100,6 @@ export default function Product() {
 
           <p className="text-charcoal/70 leading-relaxed mb-6">{product.tagline}</p>
 
-          <div className="p-3 rounded-xl bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-amber-500/15 border border-amber-400/40 text-xs text-charcoal/80 mb-6 flex items-center justify-between">
-            <span className="flex items-center gap-1.5 font-semibold text-deep-orange">
-              <span>🪔</span> Diwali Offer: Code <strong className="font-mono text-charcoal bg-amber-200/60 px-1.5 py-0.5 rounded">DIWALI20</strong> for 20% OFF
-            </span>
-            <span className="text-[11px] text-forest font-bold">Free Shipping &gt; ₹500</span>
-          </div>
-
           <div className="flex flex-wrap gap-2 mb-6">
             {product.highlights.map((h) => (
               <span key={h} className="text-xs font-semibold bg-beige/70 text-charcoal/70 px-3 py-1.5 rounded-full">

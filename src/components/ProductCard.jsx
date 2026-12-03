@@ -23,10 +23,6 @@ export default function ProductCard({ product }) {
         <span className="absolute top-3 left-3 z-10 bg-red-600 text-white text-[11px] font-bold px-2.5 py-1 rounded-full shadow-sm">
           OUT OF STOCK
         </span>
-      ) : product.id === "diwali-gift-box" || product.festive ? (
-        <span className="absolute top-3 left-3 z-10 bg-gradient-to-r from-amber-500 to-orange-500 text-cream text-[11px] font-bold px-2.5 py-1 rounded-full shadow-sm flex items-center gap-1">
-          <span>🪔</span> DIWALI SPECIAL
-        </span>
       ) : (
         discount > 0 && (
           <span className="absolute top-3 left-3 z-10 bg-forest text-cream text-[11px] font-bold px-2.5 py-1 rounded-full">

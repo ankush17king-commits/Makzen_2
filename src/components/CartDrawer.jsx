@@ -1,9 +1,7 @@
 import { Link } from "react-router-dom";
-import { X, Minus, Plus, ShoppingBag, Truck, Sparkles, Gift } from "lucide-react";
+import { X, Minus, Plus, ShoppingBag, Truck } from "lucide-react";
 import ProductImage from "./ProductImage";
-import Deepak from "./Deepak";
 import { useStore } from "../context/StoreContext";
-import { useDiwali } from "../context/DiwaliContext";
 
 export default function CartDrawer() {
   const {
@@ -15,14 +13,8 @@ export default function CartDrawer() {
     subtotal,
     freeShippingThreshold,
     shippingFee,
-    discountAmount,
-    appliedCoupon,
-    applyCoupon,
-    removeCoupon,
     finalTotal,
   } = useStore();
-
-  const { isDiwaliActive } = useDiwali();
 
   const threshold = freeShippingThreshold || 500;
   const freeShippingLeft = Math.max(0, threshold - subtotal);
@@ -48,11 +40,6 @@ export default function CartDrawer() {
         <div className="flex items-center justify-between px-5 py-4 border-b border-charcoal/10 bg-beige/30">
           <h2 className="font-display font-bold text-xl flex items-center gap-2">
             <ShoppingBag size={18} /> Your Cart
-            {isDiwaliActive && (
-              <span className="text-[10px] bg-amber-500/15 text-deep-orange border border-amber-500/30 px-2 py-0.5 rounded-full font-sans font-bold flex items-center gap-1">
-                <Deepak size={14} glow={false} /> Diwali Special
-              </span>
-            )}
           </h2>
           <button onClick={() => setCartOpen(false)} aria-label="Close cart" className="hover:text-saffron p-1">
             <X size={22} />
@@ -77,7 +64,7 @@ export default function CartDrawer() {
         ) : (
           <>
             {/* FREE SHIPPING PROGRESS BAR */}
-            <div className="px-5 py-3 bg-amber-50 border-b border-amber-200/50">
+            <div className="px-5 py-3 bg-saffron/10 border-b border-saffron/20">
               <div className="flex items-center justify-between text-xs font-semibold mb-1.5 text-charcoal">
                 <span className="flex items-center gap-1.5">
                   <Truck size={14} className={freeShippingLeft === 0 ? "text-forest" : "text-deep-orange"} />
@@ -87,59 +74,19 @@ export default function CartDrawer() {
                       <strong className="text-forest">FREE Delivery</strong>!
                     </>
                   ) : (
-                    <span className="text-forest font-bold">🎉 You've unlocked FREE Delivery!</span>
+                    <span className="text-forest font-bold">You've unlocked FREE Delivery!</span>
                   )}
                 </span>
                 <span className="text-[11px] text-charcoal/60">Target: ₹{threshold}</span>
               </div>
 
-              {/* Progress bar with Diya milestone */}
-              <div className="w-full bg-amber-200/50 h-2 rounded-full overflow-hidden relative">
+              <div className="w-full bg-charcoal/10 h-2 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-amber-400 via-orange-500 to-forest rounded-full transition-all duration-500 ease-out"
+                  className="h-full bg-gradient-to-r from-saffron to-forest rounded-full transition-all duration-500 ease-out"
                   style={{ width: `${progressPercent}%` }}
                 />
               </div>
-
-              {freeShippingLeft === 0 && (
-                <p className="text-[11px] text-forest font-semibold mt-1 flex items-center gap-1">
-                  <Gift size={12} /> Free festive Diya included with your ₹500+ Diwali order!
-                </p>
-              )}
             </div>
-
-            {/* DIWALI OFFER COUPON BANNER IN CART DRAWER */}
-            {isDiwaliActive && (
-              <div className="mx-4 mt-3 p-2.5 rounded-xl bg-gradient-to-r from-amber-500/10 via-orange-500/10 to-amber-500/10 border border-amber-400/40 text-xs flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Sparkles size={15} className="text-deep-orange shrink-0" />
-                  <div>
-                    <span className="font-bold text-deep-orange block">Diwali 20% OFF Offer</span>
-                    <span className="text-[11px] text-charcoal/70">
-                      {appliedCoupon?.code === "DIWALI20"
-                        ? "Applied: Saving 20% on order!"
-                        : "Use coupon DIWALI20"}
-                    </span>
-                  </div>
-                </div>
-
-                {appliedCoupon?.code === "DIWALI20" ? (
-                  <button
-                    onClick={removeCoupon}
-                    className="text-[11px] text-red-600 hover:underline font-semibold"
-                  >
-                    Remove
-                  </button>
-                ) : (
-                  <button
-                    onClick={() => applyCoupon("DIWALI20")}
-                    className="btn-diwali rounded-full px-3 py-1 text-[11px] font-bold"
-                  >
-                    Apply
-                  </button>
-                )}
-              </div>
-            )}
 
             {/* CART ITEMS LIST */}
             <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
@@ -190,20 +137,11 @@ export default function CartDrawer() {
                 <span className="font-semibold text-charcoal">₹{subtotal}</span>
               </div>
 
-              {discountAmount > 0 && (
-                <div className="flex items-center justify-between text-sm text-forest font-semibold">
-                  <span className="flex items-center gap-1">
-                    <Sparkles size={13} /> Diwali Discount ({appliedCoupon?.code})
-                  </span>
-                  <span>-₹{discountAmount}</span>
-                </div>
-              )}
-
               <div className="flex items-center justify-between text-sm text-charcoal/70">
                 <span>Shipping</span>
                 <span className="font-semibold text-charcoal">
                   {shippingFee === 0 ? (
-                    <span className="text-forest font-bold">FREE (Orders &gt; ₹500)</span>
+                    <span className="text-forest font-bold">FREE (Orders &gt; ₹{threshold})</span>
                   ) : (
                     `₹${shippingFee}`
                   )}
