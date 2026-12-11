@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import {
   Lock,
@@ -13,12 +13,27 @@ import {
   MessageSquare,
   Search,
   LogOut,
-  X
+  X,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  ShieldAlert
 } from "lucide-react";
 import { useStore } from "../context/StoreContext";
 import ProductImage from "../components/ProductImage";
-
-const AUTH_STORAGE_KEY = "makzen_admin_authenticated_v1";
+import {
+  DEFAULT_ADMIN_PIN_HASH,
+  verifyPin,
+  createPinRecord,
+  validateNewPasscode,
+  getLockoutState,
+  recordFailedAttempt,
+  clearFailedAttempts,
+  createAdminSession,
+  validateAdminSession,
+  touchAdminSession,
+  clearAdminSession
+} from "../utils/adminAuth";
 
 export default function Admin() {
   const {
@@ -37,13 +52,19 @@ export default function Admin() {
     showToast
   } = useStore();
 
-  const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    return localStorage.getItem(AUTH_STORAGE_KEY) === "true";
-  });
+  const activePinHash = settings?.adminPinHash || DEFAULT_ADMIN_PIN_HASH;
+  const isDefaultPin = activePinHash === DEFAULT_ADMIN_PIN_HASH;
+
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
 
   const [pinInput, setPinInput] = useState("");
+  const [showPin, setShowPin] = useState(false);
   const [pinError, setPinError] = useState(false);
+  const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [lockout, setLockout] = useState(() => getLockoutState());
   const [activeTab, setActiveTab] = useState("dashboard");
+  const lastTouchRef = useRef(0);
 
   // Product edit modal state
   const [editingProduct, setEditingProduct] = useState(null);
@@ -69,33 +90,165 @@ export default function Admin() {
   const [orderSearch, setOrderSearch] = useState("");
 
   // Settings PIN change state
+  const [currentPinInput, setCurrentPinInput] = useState("");
   const [newPin, setNewPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const [savingPin, setSavingPin] = useState(false);
   const [newPhone, setNewPhone] = useState(settings?.phone || "+91 70009 09219");
 
   useEffect(() => {
     document.title = "Makzen Admin — Store Dashboard";
+    let robotsMeta = document.querySelector('meta[name="robots"]');
+    let created = false;
+    const prevContent = robotsMeta?.getAttribute("content");
+    if (!robotsMeta) {
+      robotsMeta = document.createElement("meta");
+      robotsMeta.setAttribute("name", "robots");
+      document.head.appendChild(robotsMeta);
+      created = true;
+    }
+    robotsMeta.setAttribute("content", "noindex, nofollow");
+    return () => {
+      if (created) {
+        robotsMeta.remove();
+      } else if (prevContent !== null && prevContent !== undefined) {
+        robotsMeta.setAttribute("content", prevContent);
+      }
+    };
   }, []);
 
-  const handlePinSubmit = (e) => {
+  // Validate existing tab session on mount / hash change
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const valid = await validateAdminSession(activePinHash);
+      if (active) {
+        setIsAuthenticated(valid);
+        setCheckingSession(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activePinHash]);
+
+  // Countdown timer when temporarily locked out
+  useEffect(() => {
+    if (!lockout.locked) return;
+    const timer = setInterval(() => {
+      const next = getLockoutState();
+      setLockout(next);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [lockout.locked]);
+
+  // Auto-lock on inactivity or session expiry
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    const handleActivity = () => {
+      const now = Date.now();
+      if (now - lastTouchRef.current > 10000) {
+        lastTouchRef.current = now;
+        touchAdminSession();
+      }
+    };
+
+    const events = ["mousemove", "keydown", "click", "touchstart"];
+    events.forEach((evt) => window.addEventListener(evt, handleActivity, { passive: true }));
+
+    const checker = setInterval(async () => {
+      const valid = await validateAdminSession(activePinHash);
+      if (!valid) {
+        setIsAuthenticated(false);
+        showToast("Admin session locked due to inactivity.");
+      }
+    }, 30000);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, handleActivity));
+      clearInterval(checker);
+    };
+  }, [isAuthenticated, activePinHash, showToast]);
+
+  const handlePinSubmit = async (e) => {
     e?.preventDefault();
-    const correctPin = settings?.adminPin || "1702";
-    if (pinInput === correctPin) {
-      setIsAuthenticated(true);
-      localStorage.setItem(AUTH_STORAGE_KEY, "true");
-      setPinError(false);
-      setPinInput("");
-      showToast("Welcome to Makzen Admin!");
-    } else {
-      setPinError(true);
-      setPinInput("");
-      showToast("Incorrect PIN. Please try again.");
+    const currentLock = getLockoutState();
+    if (currentLock.locked) {
+      setLockout(currentLock);
+      return;
+    }
+    if (!pinInput || pinSubmitting) return;
+
+    setPinSubmitting(true);
+    try {
+      const isValid = await verifyPin(pinInput, activePinHash);
+      if (isValid) {
+        clearFailedAttempts();
+        setLockout(getLockoutState());
+        await createAdminSession(activePinHash);
+        setIsAuthenticated(true);
+        setPinError(false);
+        setPinInput("");
+        setShowPin(false);
+        showToast("Welcome to Makzen Admin!");
+      } else {
+        const nextLockout = recordFailedAttempt();
+        setLockout(nextLockout);
+        setPinError(true);
+        setPinInput("");
+        if (nextLockout.locked) {
+          showToast(`Too many failed attempts. Locked for ${nextLockout.remainingSeconds}s.`);
+        } else {
+          showToast("Incorrect passcode. Please try again.");
+        }
+      }
+    } finally {
+      setPinSubmitting(false);
     }
   };
 
   const handleLogout = () => {
+    clearAdminSession();
     setIsAuthenticated(false);
-    localStorage.removeItem(AUTH_STORAGE_KEY);
+    setPinInput("");
+    setShowPin(false);
     showToast("Logged out of Admin Portal.");
+  };
+
+  const handleUpdatePasscode = async (e) => {
+    e.preventDefault();
+    if (savingPin) return;
+
+    setSavingPin(true);
+    try {
+      const currentValid = await verifyPin(currentPinInput, activePinHash);
+      if (!currentValid) {
+        showToast("Current passcode is incorrect.");
+        return;
+      }
+
+      const validationError = validateNewPasscode(newPin);
+      if (validationError) {
+        showToast(validationError);
+        return;
+      }
+
+      if (newPin.trim() !== confirmPin.trim()) {
+        showToast("New passcodes do not match.");
+        return;
+      }
+
+      const newHash = await createPinRecord(newPin.trim());
+      updateSettings({ adminPinHash: newHash });
+      await createAdminSession(newHash);
+      setCurrentPinInput("");
+      setNewPin("");
+      setConfirmPin("");
+      showToast("Admin passcode updated securely!");
+    } finally {
+      setSavingPin(false);
+    }
   };
 
   const handleSaveProductEdit = (e) => {
@@ -182,7 +335,16 @@ export default function Admin() {
   });
 
   // LOCK SCREEN
+  if (checkingSession) {
+    return (
+      <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
+        <div className="text-xs font-semibold text-charcoal/50">Verifying session...</div>
+      </div>
+    );
+  }
+
   if (!isAuthenticated) {
+    const remainingBeforeLock = Math.max(0, 5 - lockout.attempts);
     return (
       <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
         <div className="bg-cream border border-charcoal/15 rounded-3xl p-8 max-w-sm w-full shadow-lg text-center">
@@ -191,38 +353,68 @@ export default function Admin() {
           </div>
 
           <h1 className="font-display font-extrabold text-2xl text-charcoal mb-1">Admin Portal</h1>
-          <p className="text-xs text-charcoal/60 mb-6">Enter your Master PIN (1702) to continue</p>
+          <p className="text-xs text-charcoal/60 mb-6">Enter your admin passcode to continue</p>
 
           <form onSubmit={handlePinSubmit} className="space-y-4">
             <div>
-              <input
-                type="password"
-                maxLength={8}
-                autoFocus
-                placeholder="Enter PIN"
-                value={pinInput}
-                onChange={(e) => {
-                  setPinInput(e.target.value);
-                  setPinError(false);
-                }}
-                className={`w-full text-center tracking-[8px] font-bold text-2xl py-3.5 px-4 rounded-xl border bg-white outline-none ${
-                  pinError ? "border-red-500 ring-2 ring-red-200" : "border-charcoal/20 focus:border-forest"
-                }`}
-              />
-              {pinError && (
-                <p className="text-xs font-semibold text-red-600 mt-2">Incorrect PIN. Try again.</p>
+              <div className="relative">
+                <input
+                  type={showPin ? "text" : "password"}
+                  maxLength={32}
+                  autoFocus
+                  autoComplete="current-password"
+                  disabled={lockout.locked || pinSubmitting}
+                  placeholder="Enter passcode"
+                  value={pinInput}
+                  onChange={(e) => {
+                    setPinInput(e.target.value);
+                    setPinError(false);
+                  }}
+                  className={`w-full text-center tracking-[4px] font-bold text-xl py-3.5 pl-4 pr-11 rounded-xl border bg-white outline-none disabled:opacity-50 ${
+                    pinError || lockout.locked
+                      ? "border-red-500 ring-2 ring-red-200"
+                      : "border-charcoal/20 focus:border-forest"
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPin((s) => !s)}
+                  aria-label={showPin ? "Hide passcode" : "Show passcode"}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-charcoal/45 hover:text-charcoal p-1"
+                >
+                  {showPin ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </div>
+              {lockout.locked ? (
+                <p className="text-xs font-semibold text-red-600 mt-2">
+                  Too many failed attempts. Try again in {lockout.remainingSeconds}s.
+                </p>
+              ) : (
+                pinError && (
+                  <p className="text-xs font-semibold text-red-600 mt-2">
+                    Incorrect passcode. {remainingBeforeLock} attempt{remainingBeforeLock === 1 ? "" : "s"} left before lockout.
+                  </p>
+                )
               )}
             </div>
 
             <button
               type="submit"
-              className="btn-primary w-full rounded-full py-3.5 text-sm font-bold shadow-sm"
+              disabled={lockout.locked || pinSubmitting || !pinInput}
+              className="btn-primary w-full rounded-full py-3.5 text-sm font-bold shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              UNLOCK DASHBOARD
+              {lockout.locked
+                ? `LOCKED (${lockout.remainingSeconds}s)`
+                : pinSubmitting
+                ? "VERIFYING..."
+                : "UNLOCK DASHBOARD"}
             </button>
           </form>
 
-          <div className="mt-8 pt-4 border-t border-charcoal/10">
+          <div className="mt-8 pt-4 border-t border-charcoal/10 flex flex-col gap-2">
+            <p className="text-[11px] text-charcoal/45 flex items-center justify-center gap-1">
+              <ShieldCheck size={12} /> Auto-locks after 15m of inactivity
+            </p>
             <Link to="/" className="text-xs text-charcoal/50 hover:text-charcoal flex items-center justify-center gap-1">
               ← Return to Makzen Store
             </Link>
@@ -269,6 +461,22 @@ export default function Admin() {
           </button>
         </div>
       </div>
+
+      {/* Default PIN warning banner */}
+      {isDefaultPin && (
+        <div className="mb-6 bg-amber-50 border border-amber-300 rounded-2xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-amber-900 text-xs font-semibold">
+            <ShieldAlert size={18} className="text-amber-600 shrink-0" />
+            <span>You are currently using the default passcode. Update it to a strong custom passcode right away.</span>
+          </div>
+          <button
+            onClick={() => setActiveTab("settings")}
+            className="text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-xl shrink-0 self-start sm:self-center transition-colors"
+          >
+            Change Passcode
+          </button>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 mb-8 bg-beige/50 p-1.5 rounded-2xl border border-charcoal/10">
@@ -685,37 +893,62 @@ export default function Admin() {
         <div className="max-w-2xl bg-cream border border-charcoal/10 rounded-2xl p-6 md:p-8 shadow-sm space-y-8">
           <div>
             <h2 className="font-display font-bold text-xl text-charcoal">Admin & Store Settings</h2>
-            <p className="text-xs text-charcoal/60 mt-0.5">Manage your Master PIN and store details</p>
+            <p className="text-xs text-charcoal/60 mt-0.5">Manage your admin passcode and store details</p>
           </div>
 
-          <div className="space-y-4 pt-2">
-            <h3 className="font-bold text-sm text-charcoal">Change Admin Master PIN</h3>
-            <div className="flex gap-3">
+          <form onSubmit={handleUpdatePasscode} className="space-y-4 pt-2">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-sm text-charcoal">Change Admin Passcode</h3>
+              <span className="text-[11px] font-semibold text-forest flex items-center gap-1">
+                <ShieldCheck size={13} /> SHA-256 salted
+              </span>
+            </div>
+
+            <div className="space-y-3">
               <input
                 type="password"
-                maxLength={8}
-                placeholder="New 4-digit PIN (e.g. 1702)"
-                value={newPin}
-                onChange={(e) => setNewPin(e.target.value)}
+                maxLength={32}
+                required
+                autoComplete="current-password"
+                placeholder="Current passcode"
+                value={currentPinInput}
+                onChange={(e) => setCurrentPinInput(e.target.value)}
                 className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm outline-none focus:border-forest"
               />
+              <div className="grid sm:grid-cols-2 gap-3">
+                <input
+                  type="password"
+                  maxLength={32}
+                  required
+                  autoComplete="new-password"
+                  placeholder="New passcode (min 6 chars)"
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value)}
+                  className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm outline-none focus:border-forest"
+                />
+                <input
+                  type="password"
+                  maxLength={32}
+                  required
+                  autoComplete="new-password"
+                  placeholder="Confirm new passcode"
+                  value={confirmPin}
+                  onChange={(e) => setConfirmPin(e.target.value)}
+                  className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm outline-none focus:border-forest"
+                />
+              </div>
               <button
-                onClick={() => {
-                  if (!newPin || newPin.length < 4) {
-                    showToast("PIN must be at least 4 digits");
-                    return;
-                  }
-                  updateSettings({ adminPin: newPin });
-                  setNewPin("");
-                  showToast("Admin PIN updated successfully!");
-                }}
-                className="btn-primary rounded-xl px-6 text-xs font-bold shrink-0"
+                type="submit"
+                disabled={savingPin}
+                className="btn-primary rounded-xl px-6 py-3 text-xs font-bold disabled:opacity-50"
               >
-                Save PIN
+                {savingPin ? "Updating..." : "Update Passcode"}
               </button>
             </div>
-            <p className="text-[11px] text-charcoal/50">Current Master PIN is 1702.</p>
-          </div>
+            <p className="text-[11px] text-charcoal/50">
+              Use at least 6 characters (letters and numbers recommended). Sessions lock automatically after 15 minutes of inactivity or when you close the browser.
+            </p>
+          </form>
 
           <div className="space-y-4 pt-6 border-t border-charcoal/10">
             <h3 className="font-bold text-sm text-charcoal">WhatsApp Order Phone Number</h3>

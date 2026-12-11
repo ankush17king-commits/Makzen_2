@@ -1,5 +1,10 @@
 import { createContext, useContext, useEffect, useMemo, useState, useCallback } from "react";
 import { products as defaultProducts } from "../data/products";
+import {
+  DEFAULT_ADMIN_PIN_HASH,
+  LEGACY_AUTH_KEY,
+  createPinRecord,
+} from "../utils/adminAuth";
 
 const StoreContext = createContext(null);
 
@@ -10,7 +15,7 @@ const ORDERS_LOG_KEY = "makzen_orders_log_v1";
 const SETTINGS_KEY = "makzen_settings_v1";
 
 const DEFAULT_SETTINGS = {
-  adminPin: "1702",
+  adminPinHash: DEFAULT_ADMIN_PIN_HASH,
   phone: "+91 70009 09219",
   waNumber: "917000909219",
   freeShippingThreshold: 500,
@@ -31,10 +36,11 @@ function readSettingsStorage() {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw);
-    if (parsed.freeShippingThreshold === 599 || !parsed.freeShippingThreshold) {
-      parsed.freeShippingThreshold = 500;
+    const { adminPin: _legacyPin, ...rest } = parsed;
+    if (rest.freeShippingThreshold === 599 || !rest.freeShippingThreshold) {
+      rest.freeShippingThreshold = 500;
     }
-    return { ...DEFAULT_SETTINGS, ...parsed };
+    return { ...DEFAULT_SETTINGS, ...rest };
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -53,6 +59,33 @@ export function StoreProvider({ children }) {
   useEffect(() => {
     localStorage.setItem(PRODUCTS_OVERRIDE_KEY, JSON.stringify(productOverrides));
   }, [productOverrides]);
+
+  // Migrate any legacy plaintext adminPin / auth boolean out of localStorage
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        localStorage.removeItem(LEGACY_AUTH_KEY);
+        const raw = localStorage.getItem(SETTINGS_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed.adminPin) {
+          const hashed = parsed.adminPinHash || (await createPinRecord(String(parsed.adminPin)));
+          if (!cancelled) {
+            setSettings((prev) => {
+              const { adminPin: _drop, ...clean } = prev;
+              return { ...clean, adminPinHash: hashed };
+            });
+          }
+        }
+      } catch {
+        // Ignore migration errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     localStorage.setItem(ORDERS_LOG_KEY, JSON.stringify(orders));
