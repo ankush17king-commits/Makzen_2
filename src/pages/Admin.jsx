@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
+import QRCode from "qrcode";
 import {
   Lock,
   Package,
@@ -17,7 +18,9 @@ import {
   Eye,
   EyeOff,
   ShieldCheck,
-  ShieldAlert
+  ShieldAlert,
+  Smartphone,
+  Copy
 } from "lucide-react";
 import { useStore } from "../context/StoreContext";
 import ProductImage from "../components/ProductImage";
@@ -35,6 +38,7 @@ import {
   touchAdminSession,
   clearAdminSession
 } from "../utils/adminAuth";
+import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from "../utils/totp";
 
 async function safeJsonFetch(url, options = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...options });
@@ -63,7 +67,9 @@ export default function Admin() {
     showToast,
     cloudSyncStatus,
     applyServerAdminData,
-    adminAuthInvalidatedAt
+    adminAuthInvalidatedAt,
+    totpEnabled,
+    setServerTotpEnabled
   } = useStore();
 
   const activePinHash = settings?.adminPinHash || DEFAULT_ADMIN_PIN_HASH;
@@ -88,6 +94,26 @@ export default function Admin() {
   const [editingProduct, setEditingProduct] = useState(null);
   const [editPrice, setEditPrice] = useState("");
   const [editMrp, setEditMrp] = useState("");
+  const [editOtp, setEditOtp] = useState("");
+  const [editPriceError, setEditPriceError] = useState("");
+  const [savingPrice, setSavingPrice] = useState(false);
+
+  // Reset catalogue OTP modal state
+  const [showResetModal, setShowResetModal] = useState(false);
+  const [resetOtp, setResetOtp] = useState("");
+  const [resetError, setResetError] = useState("");
+  const [resettingCatalog, setResettingCatalog] = useState(false);
+
+  // TOTP Authenticator setup & disable state
+  const [setupSecret, setSetupSecret] = useState("");
+  const [setupQrUrl, setSetupQrUrl] = useState("");
+  const [setupOtpInput, setSetupOtpInput] = useState("");
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupError, setSetupError] = useState("");
+  const [showDisableTotp, setShowDisableTotp] = useState(false);
+  const [disablePasscode, setDisablePasscode] = useState("");
+  const [disableOtp, setDisableOtp] = useState("");
+  const [disableBusy, setDisableBusy] = useState(false);
 
   // Manual order modal state
   const [showManualOrderModal, setShowManualOrderModal] = useState(false);
@@ -389,20 +415,181 @@ export default function Admin() {
     }
   };
 
-  const handleSaveProductEdit = (e) => {
+  const handleStartTotpSetup = async () => {
+    setSetupBusy(true);
+    setSetupError("");
+    setSetupOtpInput("");
+    try {
+      let secret = "";
+      let otpauthUri = "";
+      if (serverAuthMode) {
+        const { res, data } = await safeJsonFetch("/api/admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "beginTotpSetup" }),
+        });
+        if (!res.ok || !data?.ok) {
+          setSetupError(data?.error || "Failed to start OTP setup.");
+          return;
+        }
+        secret = data.secret;
+        otpauthUri = data.otpauthUri;
+      } else {
+        secret = generateTotpSecret();
+        otpauthUri = buildOtpAuthUri(secret);
+      }
+
+      const qrUrl = await QRCode.toDataURL(otpauthUri, { width: 200, margin: 1 });
+      setSetupSecret(secret);
+      setSetupQrUrl(qrUrl);
+    } catch {
+      setSetupError("Could not generate QR code. Please try again.");
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleConfirmTotpSetup = async (e) => {
     e.preventDefault();
-    if (!editingProduct) return;
+    if (setupBusy) return;
+    const cleanOtp = setupOtpInput.replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setSetupError("Enter the 6-digit code from your Authenticator app.");
+      return;
+    }
+    setSetupBusy(true);
+    setSetupError("");
+    try {
+      if (serverAuthMode) {
+        const { res, data } = await safeJsonFetch("/api/admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "confirmTotpSetup", otp: cleanOtp }),
+        });
+        if (!res.ok || !data?.ok) {
+          setSetupError(data?.error || "Invalid 6-digit OTP code.");
+          return;
+        }
+        setServerTotpEnabled(true);
+      } else {
+        const ok = await verifyTotpCode(setupSecret, cleanOtp);
+        if (!ok) {
+          setSetupError("Invalid 6-digit OTP code. Check your app and try again.");
+          return;
+        }
+        updateSettings({ totpSecret: setupSecret });
+      }
+      setSetupSecret("");
+      setSetupQrUrl("");
+      setSetupOtpInput("");
+      setEditPriceError("");
+      setResetError("");
+      showToast("Authenticator OTP enabled! Price changes now require OTP.");
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async (e) => {
+    e.preventDefault();
+    if (disableBusy) return;
+    setDisableBusy(true);
+    try {
+      if (serverAuthMode) {
+        const { res, data } = await safeJsonFetch("/api/admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "disableTotp",
+            passcode: disablePasscode,
+            otp: disableOtp.replace(/\s+/g, ""),
+          }),
+        });
+        if (!res.ok || !data?.ok) {
+          showToast(data?.error || "Failed to disable Authenticator OTP.");
+          return;
+        }
+        setServerTotpEnabled(false);
+      } else {
+        const passOk = await verifyPin(disablePasscode, activePinHash);
+        if (!passOk) {
+          showToast("Current admin passcode is incorrect.");
+          return;
+        }
+        const otpOk = await verifyTotpCode(settings?.totpSecret, disableOtp);
+        if (!otpOk) {
+          showToast("Current 6-digit Authenticator OTP is incorrect.");
+          return;
+        }
+        updateSettings({ totpSecret: "" });
+      }
+      setShowDisableTotp(false);
+      setDisablePasscode("");
+      setDisableOtp("");
+      showToast("Authenticator OTP disabled.");
+    } finally {
+      setDisableBusy(false);
+    }
+  };
+
+  const handleSaveProductEdit = async (e) => {
+    e.preventDefault();
+    if (!editingProduct || savingPrice) return;
     const priceNum = Number(editPrice);
     const mrpNum = Number(editMrp);
     if (isNaN(priceNum) || priceNum <= 0) {
-      showToast("Please enter a valid selling price");
+      setEditPriceError("Please enter a valid selling price.");
       return;
     }
-    updateProduct(editingProduct.id, {
-      price: priceNum,
-      mrp: isNaN(mrpNum) || mrpNum <= 0 ? priceNum : mrpNum
-    });
-    setEditingProduct(null);
+    const cleanOtp = editOtp.replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setEditPriceError("Enter the 6-digit OTP from your Authenticator app.");
+      return;
+    }
+
+    setSavingPrice(true);
+    setEditPriceError("");
+    try {
+      const result = await updateProduct(
+        editingProduct.id,
+        {
+          price: priceNum,
+          mrp: isNaN(mrpNum) || mrpNum <= 0 ? priceNum : mrpNum,
+        },
+        cleanOtp
+      );
+      if (result?.ok) {
+        setEditingProduct(null);
+        setEditOtp("");
+      } else {
+        setEditPriceError(result?.error || "Could not update price.");
+      }
+    } finally {
+      setSavingPrice(false);
+    }
+  };
+
+  const handleConfirmResetCatalogue = async (e) => {
+    e.preventDefault();
+    if (resettingCatalog) return;
+    const cleanOtp = resetOtp.replace(/\s+/g, "");
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setResetError("Enter the 6-digit OTP from your Authenticator app.");
+      return;
+    }
+    setResettingCatalog(true);
+    setResetError("");
+    try {
+      const result = await resetProductOverrides(cleanOtp);
+      if (result?.ok) {
+        setShowResetModal(false);
+        setResetOtp("");
+      } else {
+        setResetError(result?.error || "Could not reset catalogue.");
+      }
+    } finally {
+      setResettingCatalog(false);
+    }
   };
 
   const handleCreateManualOrder = (e) => {
@@ -816,7 +1003,11 @@ export default function Admin() {
             </div>
 
             <button
-              onClick={resetProductOverrides}
+              onClick={() => {
+                setResetOtp("");
+                setResetError("");
+                setShowResetModal(true);
+              }}
               className="text-xs font-semibold text-charcoal/60 hover:text-charcoal inline-flex items-center gap-1.5 bg-beige px-3.5 py-2 rounded-xl"
             >
               <RefreshCw size={13} /> Reset to Defaults
@@ -851,6 +1042,8 @@ export default function Admin() {
                       setEditingProduct(prod);
                       setEditPrice(String(prod.price));
                       setEditMrp(String(prod.mrp));
+                      setEditOtp("");
+                      setEditPriceError("");
                     }}
                     className="inline-flex items-center gap-1.5 bg-cream border border-charcoal/20 hover:border-charcoal text-charcoal font-bold text-xs px-4 py-2.5 rounded-xl transition-colors"
                   >
@@ -1112,6 +1305,155 @@ export default function Admin() {
           </form>
 
           <div className="space-y-4 pt-6 border-t border-charcoal/10">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-bold text-sm text-charcoal flex items-center gap-1.5">
+                <Smartphone size={15} className="text-forest" /> Price-Change OTP Protection
+              </h3>
+              <span
+                className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                  totpEnabled ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                }`}
+              >
+                {totpEnabled ? "Active" : "Not Set Up"}
+              </span>
+            </div>
+
+            {totpEnabled ? (
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4 space-y-3 text-xs text-emerald-900">
+                <p className="font-semibold">
+                  Every product price or MRP change requires a live 6-digit code from your Authenticator app.
+                </p>
+                {!showDisableTotp ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowDisableTotp(true)}
+                    className="text-xs font-bold text-red-700 hover:underline"
+                  >
+                    Disable / Reset Authenticator OTP
+                  </button>
+                ) : (
+                  <form onSubmit={handleDisableTotp} className="space-y-3 pt-2 border-t border-emerald-200">
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <input
+                        type="password"
+                        required
+                        placeholder="Current admin passcode"
+                        value={disablePasscode}
+                        onChange={(e) => setDisablePasscode(e.target.value)}
+                        className="w-full bg-white px-3.5 py-2.5 rounded-xl border border-charcoal/15 text-xs outline-none focus:border-forest"
+                      />
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        placeholder="Current 6-digit OTP"
+                        value={disableOtp}
+                        onChange={(e) => setDisableOtp(e.target.value.replace(/[^0-9]/g, ""))}
+                        className="w-full bg-white px-3.5 py-2.5 rounded-xl border border-charcoal/15 text-xs font-bold tracking-widest outline-none focus:border-forest"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowDisableTotp(false);
+                          setDisablePasscode("");
+                          setDisableOtp("");
+                        }}
+                        className="px-4 py-2 rounded-xl bg-beige text-charcoal/70 font-bold text-xs"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={disableBusy}
+                        className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs disabled:opacity-50"
+                      >
+                        {disableBusy ? "Verifying..." : "Confirm Disable OTP"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ) : !setupQrUrl ? (
+              <div className="bg-beige/50 border border-charcoal/10 rounded-xl p-4 space-y-3">
+                <p className="text-xs text-charcoal/75">
+                  Link Google Authenticator, Authy, or Apple Passwords so nobody can change prices without your phone.
+                </p>
+                <button
+                  type="button"
+                  disabled={setupBusy}
+                  onClick={handleStartTotpSetup}
+                  className="btn-primary rounded-xl px-5 py-2.5 text-xs font-bold disabled:opacity-50"
+                >
+                  {setupBusy ? "Generating QR..." : "Set Up Authenticator OTP"}
+                </button>
+                {setupError && <p className="text-xs font-semibold text-red-600">{setupError}</p>}
+              </div>
+            ) : (
+              <form onSubmit={handleConfirmTotpSetup} className="bg-beige/50 border border-charcoal/15 rounded-xl p-4 space-y-4">
+                <p className="text-xs font-semibold text-charcoal">
+                  1. Scan this QR code in Google Authenticator, Authy, or Apple Passwords:
+                </p>
+                <div className="flex flex-col sm:flex-row items-center gap-4">
+                  <img
+                    src={setupQrUrl}
+                    alt="Authenticator QR Code"
+                    className="w-36 h-36 rounded-xl border border-charcoal/15 bg-white p-1.5"
+                  />
+                  <div className="space-y-2 text-xs text-charcoal/75 flex-1">
+                    <p className="font-semibold text-charcoal">Or enter setup key manually:</p>
+                    <div className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-charcoal/15 font-mono text-[11px] break-all">
+                      <span className="flex-1">{setupSecret}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(setupSecret);
+                          showToast("Setup key copied!");
+                        }}
+                        className="text-forest hover:text-saffron shrink-0"
+                        title="Copy key"
+                      >
+                        <Copy size={14} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-charcoal/70 mb-1 block">
+                    2. Enter the 6-digit code shown in your app *
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      autoComplete="one-time-code"
+                      placeholder="123456"
+                      value={setupOtpInput}
+                      onChange={(e) => {
+                        setSetupOtpInput(e.target.value.replace(/[^0-9]/g, ""));
+                        setSetupError("");
+                      }}
+                      className="flex-1 bg-white px-4 py-2.5 rounded-xl border border-charcoal/15 text-sm font-bold tracking-[4px] outline-none focus:border-forest"
+                    />
+                    <button
+                      type="submit"
+                      disabled={setupBusy}
+                      className="btn-primary rounded-xl px-5 text-xs font-bold disabled:opacity-50"
+                    >
+                      {setupBusy ? "Verifying..." : "Verify & Enable"}
+                    </button>
+                  </div>
+                  {setupError && <p className="text-xs font-semibold text-red-600 mt-1.5">{setupError}</p>}
+                </div>
+              </form>
+            )}
+          </div>
+
+          <div className="space-y-4 pt-6 border-t border-charcoal/10">
             <h3 className="font-bold text-sm text-charcoal">WhatsApp Order Phone Number</h3>
             <div className="flex gap-3">
               <input
@@ -1139,8 +1481,8 @@ export default function Admin() {
 
       {/* EDIT PRICE MODAL */}
       {editingProduct && (
-        <div className="fixed inset-0 bg-charcoal/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-cream rounded-3xl p-6 max-w-md w-full shadow-2xl border border-charcoal/15">
+        <div className="fixed inset-0 bg-charcoal/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-cream rounded-3xl p-6 max-w-md w-full shadow-2xl border border-charcoal/15 my-8">
             <div className="flex items-center justify-between pb-4 border-b border-charcoal/10 mb-4">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 bg-beige rounded-xl flex items-center justify-center">
@@ -1153,44 +1495,235 @@ export default function Admin() {
               </button>
             </div>
 
-            <form onSubmit={handleSaveProductEdit} className="space-y-4">
-              <div>
-                <label className="text-xs font-bold text-charcoal/70 mb-1 block">Selling Price (₹) *</label>
-                <input
-                  type="number"
-                  required
-                  value={editPrice}
-                  onChange={(e) => setEditPrice(e.target.value)}
-                  className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm font-bold outline-none focus:border-forest"
-                />
-              </div>
+            {!totpEnabled ? (
+              <div className="space-y-4">
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900">
+                  <p className="font-bold mb-0.5">Authenticator OTP Setup Required</p>
+                  <p>Link Google Authenticator, Authy, or Apple Passwords once to require a 6-digit OTP on every price change.</p>
+                </div>
 
-              <div>
-                <label className="text-xs font-bold text-charcoal/70 mb-1 block">MRP (Crossed-out Price ₹)</label>
-                <input
-                  type="number"
-                  value={editMrp}
-                  onChange={(e) => setEditMrp(e.target.value)}
-                  className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm outline-none focus:border-forest"
-                />
-              </div>
+                {!setupQrUrl ? (
+                  <div className="space-y-3">
+                    <button
+                      type="button"
+                      disabled={setupBusy}
+                      onClick={handleStartTotpSetup}
+                      className="btn-primary w-full py-3 text-xs font-bold rounded-full disabled:opacity-50"
+                    >
+                      {setupBusy ? "Generating QR Code..." : "Set Up Authenticator OTP Now"}
+                    </button>
+                    {setupError && <p className="text-xs font-semibold text-red-600">{setupError}</p>}
+                  </div>
+                ) : (
+                  <form onSubmit={handleConfirmTotpSetup} className="space-y-4">
+                    <div className="flex flex-col items-center gap-3 bg-beige/40 p-4 rounded-2xl border border-charcoal/10">
+                      <img
+                        src={setupQrUrl}
+                        alt="Authenticator QR Code"
+                        className="w-40 h-40 rounded-xl border border-charcoal/15 bg-white p-1.5"
+                      />
+                      <div className="w-full text-[11px] text-charcoal/70 text-center">
+                        <p className="font-semibold mb-1">Manual Key:</p>
+                        <div className="flex items-center justify-center gap-2 bg-white px-3 py-1.5 rounded-lg border border-charcoal/15 font-mono break-all">
+                          <span>{setupSecret}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(setupSecret);
+                              showToast("Setup key copied!");
+                            }}
+                            className="text-forest hover:text-saffron shrink-0"
+                          >
+                            <Copy size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
 
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingProduct(null)}
-                  className="flex-1 py-3 text-xs font-bold rounded-full bg-beige text-charcoal/70"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 btn-primary py-3 text-xs font-bold rounded-full shadow-sm"
-                >
-                  Save Changes
-                </button>
+                    <div>
+                      <label className="text-xs font-bold text-charcoal/70 mb-1 block">
+                        Enter 6-digit Authenticator OTP *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        autoComplete="one-time-code"
+                        placeholder="123456"
+                        value={setupOtpInput}
+                        onChange={(e) => {
+                          setSetupOtpInput(e.target.value.replace(/[^0-9]/g, ""));
+                          setSetupError("");
+                        }}
+                        className="w-full text-center tracking-[6px] font-bold text-lg bg-white px-4 py-3 rounded-xl border border-charcoal/20 outline-none focus:border-forest"
+                      />
+                      {setupError && <p className="text-xs font-semibold text-red-600 mt-1.5">{setupError}</p>}
+                    </div>
+
+                    <div className="flex gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setEditingProduct(null)}
+                        className="flex-1 py-3 text-xs font-bold rounded-full bg-beige text-charcoal/70"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={setupBusy}
+                        className="flex-1 btn-primary py-3 text-xs font-bold rounded-full shadow-sm disabled:opacity-50"
+                      >
+                        {setupBusy ? "Verifying..." : "Verify & Enable"}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
-            </form>
+            ) : (
+              <form onSubmit={handleSaveProductEdit} className="space-y-4">
+                <div>
+                  <label className="text-xs font-bold text-charcoal/70 mb-1 block">Selling Price (₹) *</label>
+                  <input
+                    type="number"
+                    required
+                    value={editPrice}
+                    onChange={(e) => setEditPrice(e.target.value)}
+                    className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm font-bold outline-none focus:border-forest"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-charcoal/70 mb-1 block">MRP (Crossed-out Price ₹)</label>
+                  <input
+                    type="number"
+                    value={editMrp}
+                    onChange={(e) => setEditMrp(e.target.value)}
+                    className="w-full bg-beige/40 px-4 py-3 rounded-xl border border-charcoal/15 text-sm outline-none focus:border-forest"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-charcoal/70 mb-1 flex items-center gap-1.5">
+                    <Smartphone size={13} className="text-forest" /> Authenticator OTP (6-digit code) *
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    autoComplete="one-time-code"
+                    placeholder="Enter 6-digit OTP"
+                    value={editOtp}
+                    onChange={(e) => {
+                      setEditOtp(e.target.value.replace(/[^0-9]/g, ""));
+                      setEditPriceError("");
+                    }}
+                    className="w-full text-center tracking-[6px] font-bold text-lg bg-white px-4 py-3 rounded-xl border border-charcoal/20 outline-none focus:border-forest"
+                  />
+                  {editPriceError && (
+                    <p className="text-xs font-semibold text-red-600 mt-1.5">{editPriceError}</p>
+                  )}
+                </div>
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingProduct(null)}
+                    className="flex-1 py-3 text-xs font-bold rounded-full bg-beige text-charcoal/70"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPrice}
+                    className="flex-1 btn-primary py-3 text-xs font-bold rounded-full shadow-sm disabled:opacity-50"
+                  >
+                    {savingPrice ? "Verifying OTP..." : "Save Changes"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* RESET CATALOGUE OTP MODAL */}
+      {showResetModal && (
+        <div className="fixed inset-0 bg-charcoal/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-cream rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-charcoal/15">
+            <div className="flex items-center justify-between pb-3 border-b border-charcoal/10 mb-4">
+              <h3 className="font-bold text-base text-charcoal">Reset Catalogue to Defaults</h3>
+              <button onClick={() => setShowResetModal(false)} className="p-1 hover:text-saffron">
+                <X size={18} />
+              </button>
+            </div>
+
+            {!totpEnabled ? (
+              <div className="space-y-4">
+                <p className="text-xs text-charcoal/70">
+                  Set up Authenticator OTP in Store Settings first before resetting prices.
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowResetModal(false)}
+                    className="flex-1 py-2.5 text-xs font-bold rounded-full bg-beige text-charcoal/70"
+                  >
+                    Close
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowResetModal(false);
+                      setActiveTab("settings");
+                    }}
+                    className="flex-1 btn-primary py-2.5 text-xs font-bold rounded-full"
+                  >
+                    Go to Settings
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleConfirmResetCatalogue} className="space-y-4">
+                <p className="text-xs text-charcoal/70">
+                  This will restore all product prices and stock statuses to defaults. Enter your 6-digit Authenticator OTP to confirm.
+                </p>
+                <div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    autoComplete="one-time-code"
+                    placeholder="Enter 6-digit OTP"
+                    value={resetOtp}
+                    onChange={(e) => {
+                      setResetOtp(e.target.value.replace(/[^0-9]/g, ""));
+                      setResetError("");
+                    }}
+                    className="w-full text-center tracking-[6px] font-bold text-lg bg-white px-4 py-3 rounded-xl border border-charcoal/20 outline-none focus:border-forest"
+                  />
+                  {resetError && <p className="text-xs font-semibold text-red-600 mt-1.5">{resetError}</p>}
+                </div>
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowResetModal(false)}
+                    className="flex-1 py-2.5 text-xs font-bold rounded-full bg-beige text-charcoal/70"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={resettingCatalog}
+                    className="flex-1 btn-primary py-2.5 text-xs font-bold rounded-full disabled:opacity-50"
+                  >
+                    {resettingCatalog ? "Resetting..." : "Confirm Reset"}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

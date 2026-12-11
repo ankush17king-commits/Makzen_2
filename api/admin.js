@@ -1,4 +1,4 @@
-import { isRedisConfigured, redisGetJson, redisSetJson } from "./_lib/redis.js";
+import { isRedisConfigured, redisDel, redisGetJson, redisSetJson } from "./_lib/redis.js";
 import {
   ADMIN_PIN_KEY,
   clearServerLockout,
@@ -23,13 +23,19 @@ import {
   sanitizeProductOverride,
   sanitizePublicSettings,
 } from "./_lib/storeData.js";
+import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from "./_lib/totp.js";
+
+const TOTP_SECRET_KEY = "makzen:admin:totp:secret";
+const TOTP_PENDING_KEY = "makzen:admin:totp:pending";
 
 async function loadAdminData() {
-  const [store, orders] = await Promise.all([
+  const [store, orders, totpSecret] = await Promise.all([
     redisGetJson(STORE_KEY, {}),
     redisGetJson(ORDERS_KEY, []),
+    redisGetJson(TOTP_SECRET_KEY, null),
   ]);
   return {
+    totpEnabled: Boolean(totpSecret),
     productOverrides: store?.productOverrides && typeof store.productOverrides === "object"
       ? store.productOverrides
       : {},
@@ -39,6 +45,42 @@ async function loadAdminData() {
     },
     orders: Array.isArray(orders) ? orders : [],
   };
+}
+
+async function requirePriceOtp(req, otp) {
+  const totpSecret = await redisGetJson(TOTP_SECRET_KEY, null);
+  if (!totpSecret) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Set up Authenticator OTP first before changing prices.",
+      totpSetupRequired: true,
+    };
+  }
+
+  const totpLockKey = `totp:${getClientIp(req)}`;
+  const lockState = await getServerLockout(totpLockKey);
+  if (lockState.locked) {
+    return {
+      ok: false,
+      status: 429,
+      error: `Too many invalid OTP attempts. Try again in ${lockState.remainingSeconds}s.`,
+    };
+  }
+
+  if (!verifyTotpCode(totpSecret, otp)) {
+    const nextLock = await recordServerFailedAttempt(totpLockKey);
+    return {
+      ok: false,
+      status: 403,
+      error: nextLock.locked
+        ? `Too many invalid OTP attempts. Locked for ${nextLock.remainingSeconds}s.`
+        : "Invalid 6-digit Authenticator OTP. Please enter the current code from your app.",
+    };
+  }
+
+  await clearServerLockout(totpLockKey);
+  return { ok: true };
 }
 
 export default async function handler(req, res) {
@@ -133,10 +175,63 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, isDefaultPin: false });
     }
 
+    if (action === "beginTotpSetup") {
+      const existing = await redisGetJson(TOTP_SECRET_KEY, null);
+      if (existing) {
+        return res.status(400).json({ error: "Authenticator OTP is already enabled. Disable it first to reset." });
+      }
+      const secret = generateTotpSecret();
+      await redisSetJson(TOTP_PENDING_KEY, { secret }, 600);
+      return res.status(200).json({
+        ok: true,
+        secret,
+        otpauthUri: buildOtpAuthUri(secret),
+      });
+    }
+
+    if (action === "confirmTotpSetup") {
+      const pending = await redisGetJson(TOTP_PENDING_KEY, null);
+      if (!pending?.secret) {
+        return res.status(400).json({ error: "OTP setup expired. Please start setup again." });
+      }
+      if (!verifyTotpCode(pending.secret, body?.otp)) {
+        return res.status(400).json({ error: "Invalid 6-digit OTP code. Make sure your device clock is accurate and try again." });
+      }
+      await Promise.all([
+        redisSetJson(TOTP_SECRET_KEY, pending.secret),
+        redisDel(TOTP_PENDING_KEY),
+      ]);
+      return res.status(200).json({ ok: true, totpEnabled: true });
+    }
+
+    if (action === "disableTotp") {
+      const existing = await redisGetJson(TOTP_SECRET_KEY, null);
+      if (!existing) {
+        return res.status(200).json({ ok: true, totpEnabled: false });
+      }
+      if (!verifyPasscodeAgainstConfig(body?.passcode, authConfig)) {
+        return res.status(400).json({ error: "Current admin passcode is incorrect." });
+      }
+      if (!verifyTotpCode(existing, body?.otp)) {
+        return res.status(400).json({ error: "Current 6-digit Authenticator OTP is incorrect." });
+      }
+      await redisDel(TOTP_SECRET_KEY);
+      return res.status(200).json({ ok: true, totpEnabled: false });
+    }
+
     if (action === "updateProduct") {
       const productId = String(body?.productId || "").trim();
       if (!productId) return res.status(400).json({ error: "Missing productId" });
       const changes = sanitizeProductOverride(body?.changes || {});
+      if (changes.price !== undefined || changes.mrp !== undefined) {
+        const otpCheck = await requirePriceOtp(req, body?.otp);
+        if (!otpCheck.ok) {
+          return res.status(otpCheck.status).json({
+            error: otpCheck.error,
+            totpSetupRequired: Boolean(otpCheck.totpSetupRequired),
+          });
+        }
+      }
       const store = await redisGetJson(STORE_KEY, {});
       const overrides = { ...(store?.productOverrides || {}) };
       overrides[productId] = { ...(overrides[productId] || {}), ...changes };
@@ -166,6 +261,13 @@ export default async function handler(req, res) {
     }
 
     if (action === "resetProductOverrides") {
+      const otpCheck = await requirePriceOtp(req, body?.otp);
+      if (!otpCheck.ok) {
+        return res.status(otpCheck.status).json({
+          error: otpCheck.error,
+          totpSetupRequired: Boolean(otpCheck.totpSetupRequired),
+        });
+      }
       const store = await redisGetJson(STORE_KEY, {});
       await redisSetJson(STORE_KEY, { ...store, productOverrides: {} });
       return res.status(200).json({ ok: true, productOverrides: {} });

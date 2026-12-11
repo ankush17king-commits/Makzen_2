@@ -5,6 +5,7 @@ import {
   LEGACY_AUTH_KEY,
   createPinRecord,
 } from "../utils/adminAuth";
+import { verifyTotpCode } from "../utils/totp";
 
 async function safeFetchJson(url, options = {}) {
   const res = await fetch(url, { credentials: "same-origin", ...options });
@@ -66,6 +67,7 @@ export function StoreProvider({ children }) {
   const [toast, setToast] = useState(null);
   const [cloudSyncStatus, setCloudSyncStatus] = useState("checking"); // "checking" | "connected" | "local"
   const [adminAuthInvalidatedAt, setAdminAuthInvalidatedAt] = useState(0);
+  const [serverTotpEnabled, setServerTotpEnabled] = useState(false);
   const lastSyncRef = useRef(0);
 
   // Sync to localStorage
@@ -168,6 +170,9 @@ export function StoreProvider({ children }) {
   const applyServerAdminData = useCallback((data) => {
     if (!data || data.configured !== true) return;
     setCloudSyncStatus("connected");
+    if (typeof data.totpEnabled === "boolean") {
+      setServerTotpEnabled(data.totpEnabled);
+    }
     if (data.productOverrides && typeof data.productOverrides === "object") {
       setProductOverrides(data.productOverrides);
     }
@@ -192,12 +197,19 @@ export function StoreProvider({ children }) {
           setAdminAuthInvalidatedAt(Date.now());
           showToast(data?.error || "Admin session expired. Please log in again.");
           refreshStore();
-          return { ok: false, unauthorized: true };
+          return { ok: false, unauthorized: true, error: data?.error };
         }
         if (!res.ok || !data?.ok) {
-          showToast(data?.error || "Failed to sync change to cloud.");
-          refreshStore();
-          return { ok: false };
+          const errMsg = data?.error || "Failed to sync change to cloud.";
+          showToast(errMsg);
+          return {
+            ok: false,
+            error: errMsg,
+            totpSetupRequired: Boolean(data?.totpSetupRequired),
+          };
+        }
+        if (typeof data.totpEnabled === "boolean") {
+          setServerTotpEnabled(data.totpEnabled);
         }
         if (data.productOverrides) setProductOverrides(data.productOverrides);
         if (data.settings) setSettings((prev) => ({ ...prev, ...data.settings }));
@@ -206,7 +218,7 @@ export function StoreProvider({ children }) {
       } catch {
         showToast("Network error while syncing changes.");
         refreshStore();
-        return { ok: false };
+        return { ok: false, error: "Network error while syncing changes." };
       }
     },
     [cloudSyncStatus, refreshStore, showToast]
@@ -228,22 +240,47 @@ export function StoreProvider({ children }) {
 
   const getProduct = useCallback((id) => products.find((p) => p.id === id), [products]);
 
+  const totpEnabled = cloudSyncStatus === "connected" ? serverTotpEnabled : Boolean(settings?.totpSecret);
+
   const updateProduct = useCallback(
-    async (id, changes) => {
+    async (id, changes, otp = "") => {
+      const touchesPrice = changes.price !== undefined || changes.mrp !== undefined;
+
+      if (cloudSyncStatus === "connected") {
+        const result = await postAdminMutation({
+          action: "updateProduct",
+          productId: id,
+          changes,
+          otp,
+        });
+        if (result.ok) {
+          showToast("Product updated across mobile & web!");
+        }
+        return result;
+      }
+
+      if (touchesPrice) {
+        if (!settings?.totpSecret) {
+          const error = "Set up Authenticator OTP first before changing prices.";
+          showToast(error);
+          return { ok: false, error, totpSetupRequired: true };
+        }
+        const validOtp = await verifyTotpCode(settings.totpSecret, otp);
+        if (!validOtp) {
+          const error = "Invalid 6-digit Authenticator OTP. Please try again.";
+          showToast(error);
+          return { ok: false, error };
+        }
+      }
+
       setProductOverrides((prev) => ({
         ...prev,
         [id]: { ...(prev[id] || {}), ...changes },
       }));
-      const result = await postAdminMutation({ action: "updateProduct", productId: id, changes });
-      if (result.ok) {
-        showToast(
-          cloudSyncStatus === "connected"
-            ? "Product updated across mobile & web!"
-            : "Product updated successfully!"
-        );
-      }
+      showToast("Product updated successfully!");
+      return { ok: true };
     },
-    [cloudSyncStatus, postAdminMutation, showToast]
+    [cloudSyncStatus, postAdminMutation, settings?.totpSecret, showToast]
   );
 
   const deleteProduct = useCallback(
@@ -274,13 +311,34 @@ export function StoreProvider({ children }) {
     [postAdminMutation]
   );
 
-  const resetProductOverrides = useCallback(async () => {
-    setProductOverrides({});
-    const result = await postAdminMutation({ action: "resetProductOverrides" });
-    if (result.ok) {
+  const resetProductOverrides = useCallback(
+    async (otp = "") => {
+      if (cloudSyncStatus === "connected") {
+        const result = await postAdminMutation({ action: "resetProductOverrides", otp });
+        if (result.ok) {
+          showToast("Product catalogue reset to defaults");
+        }
+        return result;
+      }
+
+      if (!settings?.totpSecret) {
+        const error = "Set up Authenticator OTP first before resetting prices.";
+        showToast(error);
+        return { ok: false, error, totpSetupRequired: true };
+      }
+      const validOtp = await verifyTotpCode(settings.totpSecret, otp);
+      if (!validOtp) {
+        const error = "Invalid 6-digit Authenticator OTP. Please try again.";
+        showToast(error);
+        return { ok: false, error };
+      }
+
+      setProductOverrides({});
       showToast("Product catalogue reset to defaults");
-    }
-  }, [postAdminMutation, showToast]);
+      return { ok: true };
+    },
+    [cloudSyncStatus, postAdminMutation, settings?.totpSecret, showToast]
+  );
 
   // Orders Management
   const addOrder = useCallback(
@@ -347,7 +405,7 @@ export function StoreProvider({ children }) {
   const updateSettings = useCallback(
     async (newSettings) => {
       setSettings((prev) => ({ ...prev, ...newSettings }));
-      const { adminPinHash: _skip, ...publicChanges } = newSettings;
+      const { adminPinHash: _skipPin, totpSecret: _skipTotp, ...publicChanges } = newSettings;
       if (Object.keys(publicChanges).length > 0 && cloudSyncStatus === "connected") {
         const result = await postAdminMutation({ action: "updateSettings", settings: publicChanges });
         if (result.ok) {
@@ -462,6 +520,8 @@ export function StoreProvider({ children }) {
     refreshStore,
     applyServerAdminData,
     adminAuthInvalidatedAt,
+    totpEnabled,
+    setServerTotpEnabled,
   };
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
