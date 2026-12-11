@@ -36,12 +36,16 @@ export default function Cart() {
     removeFromCart,
     clearCart,
     addOrder,
+    settings,
     subtotal,
     freeShippingThreshold,
     shippingFee,
     finalTotal,
     showToast,
   } = useStore();
+
+  const storePhone = settings?.phone || STORE_PHONE;
+  const storeWaNumber = settings?.waNumber || STORE_WA_NUMBER;
 
   const [isCheckingOut, setIsCheckingOut] = useState(false);
   const [placing, setPlacing] = useState(false);
@@ -125,7 +129,7 @@ export default function Cart() {
         `_Please confirm and process this order!_`
       );
 
-      const waUrl = `https://wa.me/${STORE_WA_NUMBER}?text=${waMessage}`;
+      const waUrl = `https://wa.me/${storeWaNumber}?text=${waMessage}`;
 
       // Save order to store history for admin panel
       if (addOrder) {
@@ -159,7 +163,7 @@ export default function Cart() {
             Thank you for your order!
           </h1>
           <p className="text-charcoal/70 mb-6 max-w-md mx-auto">
-            Your order <span className="font-bold text-charcoal">#{confirmedOrder.orderId}</span> has been confirmed. Order details have been prepared for WhatsApp (<span className="font-semibold text-charcoal">{STORE_PHONE}</span>).
+            Your order <span className="font-bold text-charcoal">#{confirmedOrder.orderId}</span> has been confirmed. Order details have been prepared for WhatsApp (<span className="font-semibold text-charcoal">{storePhone}</span>).
           </p>
 
           <div className="p-4 bg-beige/60 rounded-xl mb-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-left">
@@ -169,7 +173,7 @@ export default function Cart() {
               </div>
               <div>
                 <p className="font-bold text-sm text-charcoal">WhatsApp Order Details Sent</p>
-                <p className="text-xs text-charcoal/60">Target: {STORE_PHONE}</p>
+                <p className="text-xs text-charcoal/60">Target: {storePhone}</p>
               </div>
             </div>
             <a
@@ -305,7 +309,7 @@ export default function Cart() {
             <div className="flex items-center justify-between pb-3 border-b border-charcoal/10">
               <div>
                 <h2 className="font-bold text-lg text-charcoal">Delivery & Contact Details</h2>
-                <p className="text-xs text-charcoal/60">Your order will be sent to WhatsApp {STORE_PHONE}</p>
+                <p className="text-xs text-charcoal/60">Your order will be sent to WhatsApp {storePhone}</p>
               </div>
               <button
                 type="button"
@@ -520,7 +524,7 @@ export default function Cart() {
               <Truck size={14} className="text-forest shrink-0" /> Free delivery across India on orders above ₹500.
             </div>
             <div className="flex items-center gap-2">
-              <MessageSquare size={14} className="text-[#25D366] shrink-0" /> Orders are directly sent to WhatsApp at {STORE_PHONE}.
+              <MessageSquare size={14} className="text-[#25D366] shrink-0" /> Orders are directly sent to WhatsApp at {storePhone}.
             </div>
             <div className="flex items-center gap-2">
               <ShieldCheck size={14} className="text-forest shrink-0" /> Instant confirmation & personal support.

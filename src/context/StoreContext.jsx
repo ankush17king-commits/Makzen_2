@@ -1,10 +1,20 @@
-import { createContext, useContext, useEffect, useMemo, useState, useCallback } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { products as defaultProducts } from "../data/products";
 import {
   DEFAULT_ADMIN_PIN_HASH,
   LEGACY_AUTH_KEY,
   createPinRecord,
 } from "../utils/adminAuth";
+
+async function safeFetchJson(url, options = {}) {
+  const res = await fetch(url, { credentials: "same-origin", ...options });
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    return { res, data: null };
+  }
+  const data = await res.json().catch(() => null);
+  return { res, data };
+}
 
 const StoreContext = createContext(null);
 
@@ -54,6 +64,9 @@ export function StoreProvider({ children }) {
   const [wishlist, setWishlist] = useState(() => readStorage(WISHLIST_KEY, []));
   const [isCartOpen, setCartOpen] = useState(false);
   const [toast, setToast] = useState(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState("checking"); // "checking" | "connected" | "local"
+  const [adminAuthInvalidatedAt, setAdminAuthInvalidatedAt] = useState(0);
+  const lastSyncRef = useRef(0);
 
   // Sync to localStorage
   useEffect(() => {
@@ -111,6 +124,94 @@ export function StoreProvider({ children }) {
 
   const showToast = useCallback((message) => setToast({ message, id: Date.now() }), []);
 
+  const refreshStore = useCallback(async () => {
+    try {
+      const { res, data } = await safeFetchJson("/api/store");
+      if (res.ok && data?.configured === true) {
+        setCloudSyncStatus("connected");
+        setProductOverrides(data.productOverrides && typeof data.productOverrides === "object" ? data.productOverrides : {});
+        if (data.settings && typeof data.settings === "object") {
+          setSettings((prev) => ({ ...prev, ...data.settings }));
+        }
+        return true;
+      }
+      setCloudSyncStatus("local");
+      return false;
+    } catch {
+      setCloudSyncStatus("local");
+      return false;
+    }
+  }, []);
+
+  // Load live store overrides & public settings on mount and tab focus
+  useEffect(() => {
+    lastSyncRef.current = Date.now();
+    refreshStore();
+
+    const syncIfStale = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastSyncRef.current > 5000) {
+        lastSyncRef.current = now;
+        refreshStore();
+      }
+    };
+
+    window.addEventListener("focus", syncIfStale);
+    document.addEventListener("visibilitychange", syncIfStale);
+    return () => {
+      window.removeEventListener("focus", syncIfStale);
+      document.removeEventListener("visibilitychange", syncIfStale);
+    };
+  }, [refreshStore]);
+
+  const applyServerAdminData = useCallback((data) => {
+    if (!data || data.configured !== true) return;
+    setCloudSyncStatus("connected");
+    if (data.productOverrides && typeof data.productOverrides === "object") {
+      setProductOverrides(data.productOverrides);
+    }
+    if (data.settings && typeof data.settings === "object") {
+      setSettings((prev) => ({ ...prev, ...data.settings }));
+    }
+    if (Array.isArray(data.orders)) {
+      setOrders(data.orders);
+    }
+  }, []);
+
+  const postAdminMutation = useCallback(
+    async (payload) => {
+      if (cloudSyncStatus !== "connected") return { ok: true, local: true };
+      try {
+        const { res, data } = await safeFetchJson("/api/admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401) {
+          setAdminAuthInvalidatedAt(Date.now());
+          showToast(data?.error || "Admin session expired. Please log in again.");
+          refreshStore();
+          return { ok: false, unauthorized: true };
+        }
+        if (!res.ok || !data?.ok) {
+          showToast(data?.error || "Failed to sync change to cloud.");
+          refreshStore();
+          return { ok: false };
+        }
+        if (data.productOverrides) setProductOverrides(data.productOverrides);
+        if (data.settings) setSettings((prev) => ({ ...prev, ...data.settings }));
+        if (Array.isArray(data.orders)) setOrders(data.orders);
+        return { ok: true, data };
+      } catch {
+        showToast("Network error while syncing changes.");
+        refreshStore();
+        return { ok: false };
+      }
+    },
+    [cloudSyncStatus, refreshStore, showToast]
+  );
+
   // Compute merged products with overrides (inStock, price, mrp, etc.)
   const products = useMemo(() => {
     return defaultProducts
@@ -127,71 +228,137 @@ export function StoreProvider({ children }) {
 
   const getProduct = useCallback((id) => products.find((p) => p.id === id), [products]);
 
-  const updateProduct = useCallback((id, changes) => {
-    setProductOverrides((prev) => ({
-      ...prev,
-      [id]: { ...(prev[id] || {}), ...changes },
-    }));
-    showToast("Product updated successfully!");
-  }, [showToast]);
-
-  const deleteProduct = useCallback((id) => {
-    setProductOverrides((prev) => ({
-      ...prev,
-      [id]: { ...(prev[id] || {}), deleted: true },
-    }));
-    showToast("Product deleted successfully!");
-  }, [showToast]);
-
-  const toggleProductStock = useCallback((id) => {
-    setProductOverrides((prev) => {
-      const current = prev[id]?.inStock !== undefined ? prev[id].inStock : true;
-      return {
+  const updateProduct = useCallback(
+    async (id, changes) => {
+      setProductOverrides((prev) => ({
         ...prev,
-        [id]: { ...(prev[id] || {}), inStock: !current },
-      };
-    });
-  }, []);
+        [id]: { ...(prev[id] || {}), ...changes },
+      }));
+      const result = await postAdminMutation({ action: "updateProduct", productId: id, changes });
+      if (result.ok) {
+        showToast(
+          cloudSyncStatus === "connected"
+            ? "Product updated across mobile & web!"
+            : "Product updated successfully!"
+        );
+      }
+    },
+    [cloudSyncStatus, postAdminMutation, showToast]
+  );
 
-  const resetProductOverrides = useCallback(() => {
+  const deleteProduct = useCallback(
+    async (id) => {
+      setProductOverrides((prev) => ({
+        ...prev,
+        [id]: { ...(prev[id] || {}), deleted: true },
+      }));
+      const result = await postAdminMutation({ action: "deleteProduct", productId: id });
+      if (result.ok) {
+        showToast("Product deleted successfully!");
+      }
+    },
+    [postAdminMutation, showToast]
+  );
+
+  const toggleProductStock = useCallback(
+    async (id) => {
+      setProductOverrides((prev) => {
+        const current = prev[id]?.inStock !== undefined ? prev[id].inStock : true;
+        return {
+          ...prev,
+          [id]: { ...(prev[id] || {}), inStock: !current },
+        };
+      });
+      await postAdminMutation({ action: "toggleProductStock", productId: id });
+    },
+    [postAdminMutation]
+  );
+
+  const resetProductOverrides = useCallback(async () => {
     setProductOverrides({});
-    showToast("Product catalogue reset to defaults");
-  }, [showToast]);
+    const result = await postAdminMutation({ action: "resetProductOverrides" });
+    if (result.ok) {
+      showToast("Product catalogue reset to defaults");
+    }
+  }, [postAdminMutation, showToast]);
 
   // Orders Management
-  const addOrder = useCallback((orderData) => {
-    setOrders((prev) => [
-      {
+  const addOrder = useCallback(
+    async (orderData, { isManual = false } = {}) => {
+      const enriched = {
         id: orderData.orderId || `MKZ-${Math.floor(100000 + Math.random() * 900000)}`,
         status: "Pending Payment",
         createdAt: new Date().toISOString(),
         ...orderData,
-      },
-      ...prev,
-    ]);
-  }, []);
+      };
+      setOrders((prev) => [enriched, ...prev]);
 
-  const updateOrderStatus = useCallback((orderId, status) => {
-    setOrders((prev) =>
-      prev.map((o) => (o.orderId === orderId || o.id === orderId ? { ...o, status } : o))
-    );
-    showToast(`Order status updated to: ${status}`);
-  }, [showToast]);
+      if (cloudSyncStatus === "connected") {
+        if (isManual) {
+          await postAdminMutation({ action: "addOrder", order: enriched });
+        } else {
+          try {
+            await safeFetchJson("/api/orders", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ order: enriched }),
+            });
+          } catch {
+            // Keep local order even if network fails
+          }
+        }
+      }
+    },
+    [cloudSyncStatus, postAdminMutation]
+  );
 
-  const deleteOrder = useCallback((orderId) => {
-    setOrders((prev) => prev.filter((o) => o.orderId !== orderId && o.id !== orderId));
-    showToast("Order removed from list");
-  }, [showToast]);
+  const updateOrderStatus = useCallback(
+    async (orderId, status) => {
+      setOrders((prev) =>
+        prev.map((o) => (o.orderId === orderId || o.id === orderId ? { ...o, status } : o))
+      );
+      const result = await postAdminMutation({ action: "updateOrderStatus", orderId, status });
+      if (result.ok) {
+        showToast(`Order status updated to: ${status}`);
+      }
+    },
+    [postAdminMutation, showToast]
+  );
 
-  const clearAllOrders = useCallback(() => {
+  const deleteOrder = useCallback(
+    async (orderId) => {
+      setOrders((prev) => prev.filter((o) => o.orderId !== orderId && o.id !== orderId));
+      const result = await postAdminMutation({ action: "deleteOrder", orderId });
+      if (result.ok) {
+        showToast("Order removed from list");
+      }
+    },
+    [postAdminMutation, showToast]
+  );
+
+  const clearAllOrders = useCallback(async () => {
     setOrders([]);
-    showToast("Order history cleared");
-  }, [showToast]);
+    const result = await postAdminMutation({ action: "clearAllOrders" });
+    if (result.ok) {
+      showToast("Order history cleared");
+    }
+  }, [postAdminMutation, showToast]);
 
-  const updateSettings = useCallback((newSettings) => {
-    setSettings((prev) => ({ ...prev, ...newSettings }));
-    showToast("Settings saved!");
-  }, [showToast]);
+  const updateSettings = useCallback(
+    async (newSettings) => {
+      setSettings((prev) => ({ ...prev, ...newSettings }));
+      const { adminPinHash: _skip, ...publicChanges } = newSettings;
+      if (Object.keys(publicChanges).length > 0 && cloudSyncStatus === "connected") {
+        const result = await postAdminMutation({ action: "updateSettings", settings: publicChanges });
+        if (result.ok) {
+          showToast("Settings saved across mobile & web!");
+        }
+        return;
+      }
+      showToast("Settings saved!");
+    },
+    [cloudSyncStatus, postAdminMutation, showToast]
+  );
 
   // Cart & Wishlist actions
   const addToCart = useCallback(
@@ -291,6 +458,10 @@ export function StoreProvider({ children }) {
     finalTotal,
     toast,
     showToast,
+    cloudSyncStatus,
+    refreshStore,
+    applyServerAdminData,
+    adminAuthInvalidatedAt,
   };
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;

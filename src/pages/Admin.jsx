@@ -23,6 +23,7 @@ import { useStore } from "../context/StoreContext";
 import ProductImage from "../components/ProductImage";
 import {
   DEFAULT_ADMIN_PIN_HASH,
+  SESSION_IDLE_TIMEOUT_MS,
   verifyPin,
   createPinRecord,
   validateNewPasscode,
@@ -34,6 +35,16 @@ import {
   touchAdminSession,
   clearAdminSession
 } from "../utils/adminAuth";
+
+async function safeJsonFetch(url, options = {}) {
+  const res = await fetch(url, { credentials: "same-origin", ...options });
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    return { res, data: null };
+  }
+  const data = await res.json().catch(() => null);
+  return { res, data };
+}
 
 export default function Admin() {
   const {
@@ -49,11 +60,17 @@ export default function Admin() {
     clearAllOrders,
     settings,
     updateSettings,
-    showToast
+    showToast,
+    cloudSyncStatus,
+    applyServerAdminData,
+    adminAuthInvalidatedAt
   } = useStore();
 
   const activePinHash = settings?.adminPinHash || DEFAULT_ADMIN_PIN_HASH;
-  const isDefaultPin = activePinHash === DEFAULT_ADMIN_PIN_HASH;
+
+  const [serverAuthMode, setServerAuthMode] = useState(false);
+  const [serverIsDefaultPin, setServerIsDefaultPin] = useState(false);
+  const isDefaultPin = serverAuthMode ? serverIsDefaultPin : activePinHash === DEFAULT_ADMIN_PIN_HASH;
 
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
@@ -65,6 +82,7 @@ export default function Admin() {
   const [lockout, setLockout] = useState(() => getLockoutState());
   const [activeTab, setActiveTab] = useState("dashboard");
   const lastTouchRef = useRef(0);
+  const lastActivityMsRef = useRef(Date.now());
 
   // Product edit modal state
   const [editingProduct, setEditingProduct] = useState(null);
@@ -117,12 +135,44 @@ export default function Admin() {
     };
   }, []);
 
-  // Validate existing tab session on mount / hash change
+  useEffect(() => {
+    if (settings?.phone) {
+      setNewPhone(settings.phone);
+    }
+  }, [settings?.phone]);
+
+  useEffect(() => {
+    if (adminAuthInvalidatedAt > 0) {
+      setIsAuthenticated(false);
+    }
+  }, [adminAuthInvalidatedAt]);
+
+  // Check server admin session first, falling back to local session when Redis is not configured
   useEffect(() => {
     let active = true;
     (async () => {
+      try {
+        const { res, data } = await safeJsonFetch("/api/admin");
+        if (active && res.ok && data?.configured === true) {
+          setServerAuthMode(true);
+          if (data.authenticated) {
+            applyServerAdminData(data);
+            setServerIsDefaultPin(Boolean(data.isDefaultPin));
+            lastActivityMsRef.current = Date.now();
+            setIsAuthenticated(true);
+          } else {
+            setIsAuthenticated(false);
+          }
+          setCheckingSession(false);
+          return;
+        }
+      } catch {
+        // Fallback to local verification
+      }
+
       const valid = await validateAdminSession(activePinHash);
       if (active) {
+        setServerAuthMode(false);
         setIsAuthenticated(valid);
         setCheckingSession(false);
       }
@@ -130,25 +180,35 @@ export default function Admin() {
     return () => {
       active = false;
     };
-  }, [activePinHash]);
+  }, [activePinHash, applyServerAdminData]);
 
   // Countdown timer when temporarily locked out
   useEffect(() => {
     if (!lockout.locked) return;
     const timer = setInterval(() => {
-      const next = getLockoutState();
-      setLockout(next);
+      if (serverAuthMode) {
+        setLockout((prev) => {
+          const nextSec = Math.max(0, prev.remainingSeconds - 1);
+          return nextSec > 0
+            ? { ...prev, remainingSeconds: nextSec }
+            : { locked: false, remainingSeconds: 0, attempts: prev.attempts };
+        });
+      } else {
+        setLockout(getLockoutState());
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, [lockout.locked]);
+  }, [lockout.locked, serverAuthMode]);
 
   // Auto-lock on inactivity or session expiry
   useEffect(() => {
     if (!isAuthenticated) return;
+    lastActivityMsRef.current = Date.now();
 
     const handleActivity = () => {
       const now = Date.now();
-      if (now - lastTouchRef.current > 10000) {
+      lastActivityMsRef.current = now;
+      if (!serverAuthMode && now - lastTouchRef.current > 10000) {
         lastTouchRef.current = now;
         touchAdminSession();
       }
@@ -158,6 +218,19 @@ export default function Admin() {
     events.forEach((evt) => window.addEventListener(evt, handleActivity, { passive: true }));
 
     const checker = setInterval(async () => {
+      if (serverAuthMode) {
+        if (Date.now() - lastActivityMsRef.current >= SESSION_IDLE_TIMEOUT_MS) {
+          await safeJsonFetch("/api/admin", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "logout" }),
+          }).catch(() => {});
+          setIsAuthenticated(false);
+          showToast("Admin session locked due to inactivity.");
+        }
+        return;
+      }
+
       const valid = await validateAdminSession(activePinHash);
       if (!valid) {
         setIsAuthenticated(false);
@@ -169,16 +242,52 @@ export default function Admin() {
       events.forEach((evt) => window.removeEventListener(evt, handleActivity));
       clearInterval(checker);
     };
-  }, [isAuthenticated, activePinHash, showToast]);
+  }, [isAuthenticated, serverAuthMode, activePinHash, showToast]);
 
   const handlePinSubmit = async (e) => {
     e?.preventDefault();
+    if (lockout.locked || !pinInput || pinSubmitting) return;
+
+    if (serverAuthMode) {
+      setPinSubmitting(true);
+      try {
+        const { res, data } = await safeJsonFetch("/api/admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "login", passcode: pinInput }),
+        });
+
+        if (res.ok && data?.ok) {
+          applyServerAdminData(data);
+          setServerIsDefaultPin(Boolean(data.isDefaultPin));
+          setLockout({ locked: false, remainingSeconds: 0, attempts: 0 });
+          lastActivityMsRef.current = Date.now();
+          setIsAuthenticated(true);
+          setPinError(false);
+          setPinInput("");
+          setShowPin(false);
+          showToast("Welcome to Makzen Admin!");
+        } else {
+          if (data?.lockout) {
+            setLockout(data.lockout);
+          }
+          setPinError(true);
+          setPinInput("");
+          showToast(data?.error || "Incorrect passcode. Please try again.");
+        }
+      } catch {
+        showToast("Network error while signing in.");
+      } finally {
+        setPinSubmitting(false);
+      }
+      return;
+    }
+
     const currentLock = getLockoutState();
     if (currentLock.locked) {
       setLockout(currentLock);
       return;
     }
-    if (!pinInput || pinSubmitting) return;
 
     setPinSubmitting(true);
     try {
@@ -208,7 +317,14 @@ export default function Admin() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    if (serverAuthMode) {
+      await safeJsonFetch("/api/admin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "logout" }),
+      }).catch(() => {});
+    }
     clearAdminSession();
     setIsAuthenticated(false);
     setPinInput("");
@@ -220,22 +336,44 @@ export default function Admin() {
     e.preventDefault();
     if (savingPin) return;
 
+    const validationError = validateNewPasscode(newPin);
+    if (validationError) {
+      showToast(validationError);
+      return;
+    }
+
+    if (newPin.trim() !== confirmPin.trim()) {
+      showToast("New passcodes do not match.");
+      return;
+    }
+
     setSavingPin(true);
     try {
+      if (serverAuthMode) {
+        const { res, data } = await safeJsonFetch("/api/admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "changePasscode",
+            currentPasscode: currentPinInput,
+            newPasscode: newPin.trim(),
+          }),
+        });
+        if (!res.ok || !data?.ok) {
+          showToast(data?.error || "Failed to update passcode.");
+          return;
+        }
+        setServerIsDefaultPin(false);
+        setCurrentPinInput("");
+        setNewPin("");
+        setConfirmPin("");
+        showToast("Admin passcode updated securely across all devices!");
+        return;
+      }
+
       const currentValid = await verifyPin(currentPinInput, activePinHash);
       if (!currentValid) {
         showToast("Current passcode is incorrect.");
-        return;
-      }
-
-      const validationError = validateNewPasscode(newPin);
-      if (validationError) {
-        showToast(validationError);
-        return;
-      }
-
-      if (newPin.trim() !== confirmPin.trim()) {
-        showToast("New passcodes do not match.");
         return;
       }
 
@@ -301,7 +439,7 @@ export default function Admin() {
         pincode: manualOrder.pincode
       },
       paymentMethod: manualOrder.paymentMethod
-    });
+    }, { isManual: true });
 
     setShowManualOrderModal(false);
     setManualOrder({
@@ -430,13 +568,22 @@ export default function Admin() {
       {/* Header */}
       <div className="bg-charcoal text-cream rounded-2xl p-6 mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-md">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="bg-saffron text-charcoal text-xs font-black px-2.5 py-0.5 rounded-md uppercase">
               Admin
             </span>
             <h1 className="font-display font-extrabold text-2xl md:text-3xl text-cream">
               Makzen Store Dashboard
             </h1>
+            <span
+              className={`text-[11px] font-bold px-2.5 py-1 rounded-full ${
+                cloudSyncStatus === "connected"
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "bg-amber-500/20 text-amber-200"
+              }`}
+            >
+              {cloudSyncStatus === "connected" ? "● Cloud Sync Live (Mobile & Web)" : "● Local-Only Mode"}
+            </span>
           </div>
           <p className="text-xs text-cream/70 mt-1">
             Store Contact: <span className="font-semibold text-saffron">{settings?.phone || "+91 70009 09219"}</span>
@@ -461,6 +608,20 @@ export default function Admin() {
           </button>
         </div>
       </div>
+
+      {/* Cloud Sync setup notice when Redis env vars are not attached yet */}
+      {cloudSyncStatus === "local" && (
+        <div className="mb-6 bg-beige/70 border border-charcoal/15 rounded-2xl px-5 py-4 text-xs text-charcoal/80 space-y-1">
+          <p className="font-bold text-charcoal">
+            Cross-Device Sync Not Connected Yet (Changes stay only in this browser)
+          </p>
+          <p>
+            To sync admin changes live to mobile and all visitors for free: open your project in{" "}
+            <span className="font-semibold">Vercel Dashboard → Storage → Create Database → Upstash Redis (Free)</span>,
+            connect it to this project, and redeploy.
+          </p>
+        </div>
+      )}
 
       {/* Default PIN warning banner */}
       {isDefaultPin && (
